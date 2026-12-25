@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-hungarian`: Pure-Rattle Kuhn-Munkres Hungarian Assignment & Gale-Shapley Stable Matching.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Exact $O(N^3)$ Kuhn-Munkres (`hungarian_min_cost`) finding globally optimal minimum-weight
+//!   bipartite matching on rectangular `rows x cols` cost matrices (`rows <= cols`)
+//! - Exact $O(N^2)$ Gale-Shapley (`gale_shapley_stable_matching`) finding proposer-optimal stable pairs.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+/// Solves the Minimum-Cost Linear Assignment Problem for `cost[rows][cols]` (`rows <= cols`).
+/// Returns `(assignment_per_row, total_min_cost)`.
+pub fn hungarian_min_cost(cost: &[Vec<i64>]) -> Option<(Vec<usize>, i64)> {
+    let n = cost.len();
+    if n == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let m = cost[0].len();
+    if m < n || cost.iter().any(|r| r.len() != m) {
+        return None;
+    }
+    let inf = i64::MAX / 4;
+    let mut u = vec![0i64; n + 1];
+    let mut v = vec![0i64; m + 1];
+    let mut p = vec![0usize; m + 1];
+    let mut way = vec![0usize; m + 1];
+
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![inf; m + 1];
+        let mut used = vec![false; m + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = inf;
+            let mut j1 = 0usize;
+            for j in 1..=m {
+                if !used[j] {
+                    let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=m {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut ans = vec![0usize; n];
+    for j in 1..=m {
+        if p[j] != 0 {
+            ans[p[j] - 1] = j - 1;
+        }
+    }
+    let total: i64 = ans.iter().enumerate().map(|(r, &c)| cost[r][c]).sum();
+    Some((ans, total))
+}
+
+/// Solves Gale-Shapley proposer-optimal Stable Matching for `n` proposers and `n` reviewers.
+/// `proposer_prefs[p]` lists reviewer indices from most to least preferred (likewise `reviewer_prefs[r]`).
+/// Returns `partner_of_proposer[p] = r`.
+pub fn gale_shapley_stable_matching(
+    proposer_prefs: &[Vec<usize>],
+    reviewer_prefs: &[Vec<usize>],
+) -> Option<Vec<usize>> {
+    let n = proposer_prefs.len();
+    if n == 0 || reviewer_prefs.len() != n {
+        return Some(Vec::new());
+    }
+    if proposer_prefs.iter().any(|p| p.len() != n) || reviewer_prefs.iter().any(|r| r.len() != n) {
+        return None;
+    }
+    let mut rev_rank = vec![vec![n; n]; n];
+    for (r, prefs) in reviewer_prefs.iter().enumerate() {
+        for (rank, &p) in prefs.iter().enumerate() {
+            if p >= n {
+                return None;
+            }
+            rev_rank[r][p] = rank;
+        }
+    }
+
+    let mut next_idx = vec![0usize; n];
+    let mut rev_partner: Vec<Option<usize>> = vec![None; n];
+    let mut prop_partner: Vec<Option<usize>> = vec![None; n];
+    let mut free: Vec<usize> = (0..n).rev().collect();
+
+    while let Some(p) = free.pop() {
+        if next_idx[p] >= n {
+            return None;
+        }
+        let r = proposer_prefs[p][next_idx[p]];
+        next_idx[p] += 1;
+        if r >= n {
+            return None;
+        }
+        match rev_partner[r] {
+            None => {
+                rev_partner[r] = Some(p);
+                prop_partner[p] = Some(r);
+            }
+            Some(cur_p) => {
+                if rev_rank[r][p] < rev_rank[r][cur_p] {
+                    rev_partner[r] = Some(p);
+                    prop_partner[p] = Some(r);
+                    prop_partner[cur_p] = None;
+                    free.push(cur_p);
+                } else {
+                    free.push(p);
+                }
+            }
+        }
+    }
+    prop_partner.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hungarian_optimal_assignment_and_gale_shapley_stability() {
+        let costs = vec![
+            vec![9, 2, 7, 8],
+            vec![6, 4, 3, 7],
+            vec![5, 8, 1, 8],
+            vec![7, 6, 9, 4],
+        ];
+        // Optimal: (0->1:2) + (1->0:6) + (2->2:1) + (3->3:4) = 13
+        let (assign, total) = hungarian_min_cost(&costs).unwrap();
+        assert_eq!(total, 13);
+        assert_eq!(assign, vec![1, 0, 2, 3]);
+
+        let p_prefs = vec![
+            vec![0, 1, 2],
+            vec![0, 2, 1],
+            vec![1, 0, 2],
+        ];
+        let r_prefs = vec![
+            vec![1, 0, 2],
+            vec![0, 1, 2],
+            vec![0, 1, 2],
+        ];
+        let matched = gale_shapley_stable_matching(&p_prefs, &r_prefs).unwrap();
+        assert_eq!(matched, vec![1, 0, 2]);
+    }
+}
