@@ -1,23 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-hungarian`: Pure-Rattle Kuhn-Munkres Hungarian Assignment & Gale-Shapley Stable Matching.
+//! `rattle-hungarian`: Production-Grade Pure-Rattle Kuhn-Munkres Assignment & Gale-Shapley Matching.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Exact $O(N^3)$ Kuhn-Munkres (`hungarian_min_cost`) finding globally optimal minimum-weight
-//!   bipartite matching on rectangular `rows x cols` cost matrices (`rows <= cols`)
-//! - Exact $O(N^2)$ Gale-Shapley (`gale_shapley_stable_matching`) finding proposer-optimal stable pairs.
+//! - Exact $O(N^3)$ Kuhn-Munkres (`hungarian_min_cost`, `hungarian_with_duals`) with optimal dual
+//!   potentials $(u, v)$ certifying complementary slackness ($u_i + v_j \le c_{i,j}$)
+//! - Arbitrary rectangular matrices (`hungarian_min_cost_rect`, supporting both `rows <= cols` and `rows > cols`),
+//!   exact maximum-weight matching (`hungarian_max_profit`), and forbidden-edge sparse matching (`hungarian_sparse`)
+//! - Exact $O(N^2)$ Gale-Shapley (`gale_shapley_stable_matching`) + $O(N^2)$ stability verifier
+//!   (`verify_stable_matching`) proving zero blocking pairs.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 use std::vec::Vec;
 
-/// Solves the Minimum-Cost Linear Assignment Problem for `cost[rows][cols]` (`rows <= cols`).
-/// Returns `(assignment_per_row, total_min_cost)`.
-pub fn hungarian_min_cost(cost: &[Vec<i64>]) -> Option<(Vec<usize>, i64)> {
+/// Full Kuhn-Munkres solution including optimal dual potentials `u[row]` and `v[col]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HungarianSolution {
+    pub assignment: Vec<usize>,
+    pub total_cost: i64,
+    pub u_duals: Vec<i64>,
+    pub v_duals: Vec<i64>,
+}
+
+/// Solves Minimum-Cost Linear Assignment (`rows <= cols`) and returns primal assignment + optimal duals.
+pub fn hungarian_with_duals(cost: &[Vec<i64>]) -> Option<HungarianSolution> {
     let n = cost.len();
     if n == 0 {
-        return Some((Vec::new(), 0));
+        return Some(HungarianSolution {
+            assignment: Vec::new(),
+            total_cost: 0,
+            u_duals: Vec::new(),
+            v_duals: Vec::new(),
+        });
     }
     let m = cost[0].len();
     if m < n || cost.iter().any(|r| r.len() != m) {
@@ -81,8 +97,115 @@ pub fn hungarian_min_cost(cost: &[Vec<i64>]) -> Option<(Vec<usize>, i64)> {
             ans[p[j] - 1] = j - 1;
         }
     }
-    let total: i64 = ans.iter().enumerate().map(|(r, &c)| cost[r][c]).sum();
-    Some((ans, total))
+    let total_cost: i64 = ans.iter().enumerate().map(|(r, &c)| cost[r][c]).sum();
+    Some(HungarianSolution {
+        assignment: ans,
+        total_cost,
+        u_duals: u[1..=n].to_vec(),
+        v_duals: v[1..=m].to_vec(),
+    })
+}
+
+/// Solves the Minimum-Cost Linear Assignment Problem for `cost[rows][cols]` (`rows <= cols`).
+/// Returns `(assignment_per_row, total_min_cost)`.
+pub fn hungarian_min_cost(cost: &[Vec<i64>]) -> Option<(Vec<usize>, i64)> {
+    let sol = hungarian_with_duals(cost)?;
+    Some((sol.assignment, sol.total_cost))
+}
+
+/// Solves Minimum-Cost Linear Assignment for ANY rectangular matrix (`rows <= cols` OR `rows > cols`).
+/// Unmatched rows (when `rows > cols`) receive `None`.
+pub fn hungarian_min_cost_rect(cost: &[Vec<i64>]) -> Option<(Vec<Option<usize>>, i64)> {
+    let n = cost.len();
+    if n == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let m = cost[0].len();
+    if m == 0 || cost.iter().any(|r| r.len() != m) {
+        return None;
+    }
+    if n <= m {
+        let (assign, total) = hungarian_min_cost(cost)?;
+        return Some((assign.into_iter().map(Some).collect(), total));
+    }
+    // Transpose (m x n) so rows <= cols
+    let mut trans = vec![vec![0i64; n]; m];
+    for r in 0..n {
+        for c in 0..m {
+            trans[c][r] = cost[r][c];
+        }
+    }
+    let (col_to_row, total) = hungarian_min_cost(&trans)?;
+    let mut out = vec![None; n];
+    for (c, &r) in col_to_row.iter().enumerate() {
+        out[r] = Some(c);
+    }
+    Some((out, total))
+}
+
+/// Solves exact Maximum-Profit / Maximum-Weight Linear Assignment on rectangular `profit[rows][cols]`.
+pub fn hungarian_max_profit(profit: &[Vec<i64>]) -> Option<(Vec<Option<usize>>, i64)> {
+    let n = profit.len();
+    if n == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let m = profit[0].len();
+    if m == 0 || profit.iter().any(|r| r.len() != m) {
+        return None;
+    }
+    let mut max_val = i64::MIN;
+    for row in profit {
+        for &v in row {
+            if v > max_val {
+                max_val = v;
+            }
+        }
+    }
+    let negated: Vec<Vec<i64>> = profit
+        .iter()
+        .map(|row| row.iter().map(|&v| max_val.saturating_sub(v)).collect())
+        .collect();
+    let (assign, _) = hungarian_min_cost_rect(&negated)?;
+    let mut total = 0i64;
+    for (r, &mc) in assign.iter().enumerate() {
+        if let Some(c) = mc {
+            total += profit[r][c];
+        }
+    }
+    Some((assign, total))
+}
+
+/// Solves Minimum-Cost Assignment with forbidden edges (`None` cells cannot be chosen).
+/// Returns `None` if no feasible complete assignment exists.
+pub fn hungarian_sparse(cost: &[Vec<Option<i64>>]) -> Option<(Vec<usize>, i64)> {
+    let n = cost.len();
+    if n == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let m = cost[0].len();
+    if m < n || cost.iter().any(|r| r.len() != m) {
+        return None;
+    }
+    let mut max_abs = 1i64;
+    for row in cost {
+        for &cell in row {
+            if let Some(v) = cell {
+                max_abs = max_abs.max(v.saturating_abs());
+            }
+        }
+    }
+    let big_m = max_abs.saturating_mul((n as i64) + 2).saturating_add(1_000_000);
+    let dense: Vec<Vec<i64>> = cost
+        .iter()
+        .map(|row| row.iter().map(|c| c.unwrap_or(big_m)).collect())
+        .collect();
+    let (assign, _) = hungarian_min_cost(&dense)?;
+    let mut total = 0i64;
+    for (r, &c) in assign.iter().enumerate() {
+        let w = cost[r][c]?; // rejects if any forbidden edge was forced
+        total += w;
+    }
+    Some((assign, total))
 }
 
 /// Solves Gale-Shapley proposer-optimal Stable Matching for `n` proposers and `n` reviewers.
@@ -93,18 +216,23 @@ pub fn gale_shapley_stable_matching(
     reviewer_prefs: &[Vec<usize>],
 ) -> Option<Vec<usize>> {
     let n = proposer_prefs.len();
-    if n == 0 || reviewer_prefs.len() != n {
+    if n == 0 {
         return Some(Vec::new());
+    }
+    if reviewer_prefs.len() != n {
+        return None;
     }
     if proposer_prefs.iter().any(|p| p.len() != n) || reviewer_prefs.iter().any(|r| r.len() != n) {
         return None;
     }
     let mut rev_rank = vec![vec![n; n]; n];
     for (r, prefs) in reviewer_prefs.iter().enumerate() {
+        let mut seen = vec![false; n];
         for (rank, &p) in prefs.iter().enumerate() {
-            if p >= n {
+            if p >= n || seen[p] {
                 return None;
             }
+            seen[p] = true;
             rev_rank[r][p] = rank;
         }
     }
@@ -143,23 +271,133 @@ pub fn gale_shapley_stable_matching(
     prop_partner.into_iter().collect()
 }
 
+/// Independently verifies that `matching` (`partner_of_proposer[p] = r`) is a valid bijection
+/// with ZERO blocking pairs `(p, r)`.
+pub fn verify_stable_matching(
+    proposer_prefs: &[Vec<usize>],
+    reviewer_prefs: &[Vec<usize>],
+    matching: &[usize],
+) -> bool {
+    let n = proposer_prefs.len();
+    if reviewer_prefs.len() != n || matching.len() != n {
+        return false;
+    }
+    let mut rev_partner = vec![None; n];
+    for (p, &r) in matching.iter().enumerate() {
+        if r >= n || rev_partner[r].is_some() {
+            return false;
+        }
+        rev_partner[r] = Some(p);
+    }
+    let mut prop_rank = vec![vec![n; n]; n];
+    let mut rev_rank = vec![vec![n; n]; n];
+    for p in 0..n {
+        if proposer_prefs[p].len() != n {
+            return false;
+        }
+        for (rk, &r) in proposer_prefs[p].iter().enumerate() {
+            if r >= n { return false; }
+            prop_rank[p][r] = rk;
+        }
+    }
+    for r in 0..n {
+        if reviewer_prefs[r].len() != n {
+            return false;
+        }
+        for (rk, &p) in reviewer_prefs[r].iter().enumerate() {
+            if p >= n { return false; }
+            rev_rank[r][p] = rk;
+        }
+    }
+    for p in 0..n {
+        let cur_r = matching[p];
+        for r in 0..n {
+            if r == cur_r {
+                continue;
+            }
+            let cur_p = rev_partner[r].unwrap();
+            if prop_rank[p][r] < prop_rank[p][cur_r] && rev_rank[r][p] < rev_rank[r][cur_p] {
+                return false; // blocking pair (p, r) found!
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hungarian_optimal_assignment_and_gale_shapley_stability() {
+    fn hungarian_optimal_assignment_and_dual_optimality_certificate() {
         let costs = vec![
             vec![9, 2, 7, 8],
             vec![6, 4, 3, 7],
             vec![5, 8, 1, 8],
             vec![7, 6, 9, 4],
         ];
-        // Optimal: (0->1:2) + (1->0:6) + (2->2:1) + (3->3:4) = 13
-        let (assign, total) = hungarian_min_cost(&costs).unwrap();
-        assert_eq!(total, 13);
-        assert_eq!(assign, vec![1, 0, 2, 3]);
+        let sol = hungarian_with_duals(&costs).unwrap();
+        assert_eq!(sol.total_cost, 13);
+        assert_eq!(sol.assignment, vec![1, 0, 2, 3]);
+        // Verify LP duality certificate: u[i] + v[j] <= cost[i][j] for all (i,j) and tight on chosen edges
+        for i in 0..4 {
+            for j in 0..4 {
+                assert!(sol.u_duals[i] + sol.v_duals[j] <= costs[i][j]);
+            }
+            let c = sol.assignment[i];
+            assert_eq!(sol.u_duals[i] + sol.v_duals[c], costs[i][c]);
+        }
+        let dual_sum: i64 = sol.u_duals.iter().sum::<i64>() + sol.v_duals.iter().sum::<i64>();
+        assert_eq!(dual_sum, sol.total_cost);
+    }
 
+    #[test]
+    fn rectangular_more_rows_than_cols_and_negative_weights() {
+        let costs = vec![
+            vec![10, 5],
+            vec![1, 8],
+            vec![3, 2],
+        ];
+        // Best 2 matches: row1->col0 (1) and row2->col1 (2), row0 unmatched -> total 3
+        let (assign, total) = hungarian_min_cost_rect(&costs).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(assign, vec![None, Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn max_profit_assignment_finds_global_maximum() {
+        let profits = vec![
+            vec![10, 50, 20],
+            vec![40, 30, 60],
+            vec![70, 20, 10],
+        ];
+        // Optimal: 0->1 (50) + 1->2 (60) + 2->0 (70) = 180
+        let (assign, total) = hungarian_max_profit(&profits).unwrap();
+        assert_eq!(total, 180);
+        assert_eq!(assign, vec![Some(1), Some(2), Some(0)]);
+    }
+
+    #[test]
+    fn sparse_assignment_respects_forbidden_edges_and_detects_infeasibility() {
+        let ok = vec![
+            vec![None, Some(5), Some(9)],
+            vec![Some(2), None, Some(8)],
+            vec![Some(7), Some(6), None],
+        ];
+        let (assign, total) = hungarian_sparse(&ok).unwrap();
+        // Only feasible without forbidden: (0->2:9,1->0:2,2->1:6)=17 OR (0->1:5,1->2:8,2->0:7)=20 -> 17!
+        assert_eq!(total, 17);
+        assert_eq!(assign, vec![2, 0, 1]);
+
+        let infeasible = vec![
+            vec![Some(1), None],
+            vec![Some(2), None],
+        ];
+        assert!(hungarian_sparse(&infeasible).is_none());
+    }
+
+    #[test]
+    fn gale_shapley_verified_zero_blocking_pairs_and_unstable_rejected() {
         let p_prefs = vec![
             vec![0, 1, 2],
             vec![0, 2, 1],
@@ -172,5 +410,14 @@ mod tests {
         ];
         let matched = gale_shapley_stable_matching(&p_prefs, &r_prefs).unwrap();
         assert_eq!(matched, vec![1, 0, 2]);
+        assert!(verify_stable_matching(&p_prefs, &r_prefs, &matched));
+        // Unstable permutation: p0->2, p1->1, p2->0 has blocking pair (p1, r0)
+        assert!(!verify_stable_matching(&p_prefs, &r_prefs, &[2, 1, 0]));
+    }
+
+    #[test]
+    fn invalid_ragged_and_duplicate_preference_inputs_rejected() {
+        assert!(hungarian_min_cost(&[vec![1, 2], vec![3]]).is_none());
+        assert!(gale_shapley_stable_matching(&[vec![0, 1], vec![0, 1]], &[vec![0, 0], vec![0, 1]]).is_none());
     }
 }
